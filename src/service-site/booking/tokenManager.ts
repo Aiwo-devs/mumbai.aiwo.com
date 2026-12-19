@@ -190,13 +190,23 @@ export function parseExpiresInSeconds(expiresIn: unknown): number {
   return 900;
 }
 
+const DEV_API_BASE_URL = 'https://healthcationdevapi.aiwodev.dpdns.org';
+const PROD_API_BASE_URL = 'https://healthcationapi.aiwohealth.com';
+const DEV_BOOKING_APP_KEY = '6f77224d2d44b90c628fbdb04645732b158416ff10bface9562684ced518c898';
+const PROD_BOOKING_APP_KEY = 'e9bb92ea506266c9d323c0deeef376b406b38c09eabb35d093fa203ea043da83';
+
+function isProductionEnv(): boolean {
+  return typeof import.meta !== 'undefined' && Boolean(import.meta.env?.PROD);
+}
+
 // Use literal `import.meta.env.VITE_*` accesses so Vite statically inlines them.
 function defaultBaseUrl(): string {
   const raw =
     typeof import.meta !== 'undefined' && import.meta.env
       ? import.meta.env.VITE_API_BASE_URL
       : '';
-  return (raw || 'https://healthcationdevapi.aiwodev.dpdns.org').trim().replace(/\/+$/, '');
+  const fallback = isProductionEnv() ? PROD_API_BASE_URL : DEV_API_BASE_URL;
+  return (raw || fallback).trim().replace(/\/+$/, '');
 }
 
 function defaultAppKey(): string {
@@ -204,7 +214,8 @@ function defaultAppKey(): string {
     typeof import.meta !== 'undefined' && import.meta.env
       ? import.meta.env.VITE_BOOKING_APP_KEY
       : '';
-  return (raw || '').trim();
+  const fallback = isProductionEnv() ? PROD_BOOKING_APP_KEY : DEV_BOOKING_APP_KEY;
+  return (raw || fallback).trim();
 }
 
 function resolveUrl(baseUrl: string, url: string): string {

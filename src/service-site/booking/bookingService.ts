@@ -2,17 +2,21 @@
    shapes are not typed in this project; the responses are validated at runtime. */
 import { apiFetch, BookingWriteError, classifyBookingWriteError } from './tokenManager';
 
+const IS_PROD = typeof import.meta !== 'undefined' && Boolean(import.meta.env?.PROD);
+
 // Use literal `import.meta.env.VITE_*` accesses so Vite statically inlines them.
 export const API_BASE_URL = (
   (typeof import.meta !== 'undefined' && import.meta.env ? import.meta.env.VITE_API_BASE_URL : '') ||
-  'https://healthcationdevapi.aiwodev.dpdns.org'
+  (IS_PROD
+    ? 'https://healthcationapi.aiwohealth.com'
+    : 'https://healthcationdevapi.aiwodev.dpdns.org')
 )
   .trim()
   .replace(/\/+$/, '');
 
 export const AUTH_BASE_URL = (
   (typeof import.meta !== 'undefined' && import.meta.env ? import.meta.env.VITE_AUTH_BASE_URL : '') ||
-  'https://qa.auth.aiwohealth.com/api/auth'
+  (IS_PROD ? 'https://auth.aiwohealth.com/api/auth' : 'https://qa.auth.aiwohealth.com/api/auth')
 )
   .trim()
   .replace(/\/+$/, '');
