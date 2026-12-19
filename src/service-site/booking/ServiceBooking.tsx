@@ -9,6 +9,8 @@ import './ServiceBooking.css';
 interface ServiceBookingProps {
   serviceId: string;
   serviceName: string;
+  /** Live base_price from the service catalogue (in rupees). */
+  initialBasePrice?: number | null;
   /** Optional stable backend code for the resolved service — passed through for
    * lead capture only; does not affect booking logic. */
   serviceCode?: string;
@@ -16,13 +18,22 @@ interface ServiceBookingProps {
   landingPage?: string;
 }
 
-export function ServiceBooking({ serviceId, serviceName, serviceCode, landingPage }: ServiceBookingProps) {
+export function ServiceBooking({
+  serviceId,
+  serviceName,
+  initialBasePrice,
+  serviceCode,
+  landingPage,
+}: ServiceBookingProps) {
   const [state, dispatch] = useReducer(bookingReducer, initialBookingState);
 
   // Initialize service context on mount or when props change.
   useEffect(() => {
-    dispatch({ type: 'SET_SERVICE_CONTEXT', payload: { serviceId, serviceName } });
-  }, [serviceId, serviceName]);
+    dispatch({
+      type: 'SET_SERVICE_CONTEXT',
+      payload: { serviceId, serviceName, basePrice: initialBasePrice ?? null },
+    });
+  }, [serviceId, serviceName, initialBasePrice]);
 
   // Meta BookingFormStart — fired once, the first time the user genuinely engages
   // the widget (their first slot selection: state.slot goes null → set). The

@@ -1,26 +1,24 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- the healthportal response
    shapes are not typed in this project; the responses are validated at runtime. */
-// Booking engine ported from the add-booking ServiceBooking implementation.
-// ONLY the transport layer is adapted: the original read its base URLs from
-// browser-exposed import.meta.env.VITE_* vars. Here the browser only ever calls
-// same-origin paths — /api and /auth-api on the production host (proxied to the
-// healthportal booking/auth upstreams by Netlify), or the same-origin Netlify
-// Function proxies on every other host. No backend host or secret reaches the
-// browser. All endpoints, payloads, headers and business logic are unchanged.
-const PRODUCTION_HOSTNAME = 'mumbai.aiwo.com';
-const isProductionHost =
-  typeof window !== 'undefined' && window.location.hostname === PRODUCTION_HOSTNAME;
+import { apiFetch, BookingWriteError, classifyBookingWriteError } from './tokenManager';
 
-export const API_BASE_URL = isProductionHost ? '/api' : '/.netlify/functions/booking-api-proxy';
-export const AUTH_BASE_URL = isProductionHost ? '/auth-api' : '/.netlify/functions/auth-api-proxy';
+// Use literal `import.meta.env.VITE_*` accesses so Vite statically inlines them.
+export const API_BASE_URL = (
+  (typeof import.meta !== 'undefined' && import.meta.env ? import.meta.env.VITE_API_BASE_URL : '') ||
+  'https://healthcationdevapi.aiwodev.dpdns.org'
+)
+  .trim()
+  .replace(/\/+$/, '');
+
+export const AUTH_BASE_URL = (
+  (typeof import.meta !== 'undefined' && import.meta.env ? import.meta.env.VITE_AUTH_BASE_URL : '') ||
+  'https://qa.auth.aiwohealth.com/api/auth'
+)
+  .trim()
+  .replace(/\/+$/, '');
 
 export const BRANCH_ID = 'b0a11c00-0000-4000-8000-000000000002';
 export const BRANCH_CODE = 'MUM';
-
-const JSON_HEADERS = {
-  'Content-Type': 'application/json',
-  'x-application-name': 'healthportal',
-};
 
 export interface Practitioner {
   id: string;
@@ -36,29 +34,71 @@ export interface Slot {
   hasDoctor?: boolean;
 }
 
+export function getFallbackBasePrice(serviceName?: string, serviceCode?: string): number | null {
+  const name = (serviceName || '').toLowerCase();
+  const code = (serviceCode || '').toLowerCase();
+  if (name.includes('rmr') && !name.includes('vo2')) return 4999;
+  if (name.includes('vo2')) return 7999;
+  if (name.includes('rmr')) return 4999;
+  if (name.includes('sculpt') || code.includes('sculpt') || code.includes('pfms')) return 3500;
+  if (name.includes('posture') || code.includes('posture')) return 4999;
+  if (name.includes('iv ') || name.includes('iv therapy') || code.includes('iv_')) return 1000;
+  return null;
+}
+
+export async function fetchFreshTotalPrice(
+  serviceIds: string[],
+  branchCode: string = BRANCH_CODE,
+  serviceNameHint?: string
+): Promise<number> {
+  const res = await apiFetch(
+    `/doctor/service-types/list?pageNo=1&pagesize=200&pagination_required=false&search=&branch_code=${branchCode}`
+  );
+  if (!res.ok) throw new Error(`Could not verify service price (${res.status})`);
+  const json = await res.json().catch(() => ({}));
+  const rows: any[] = json?.data ?? json?.rows ?? (Array.isArray(json) ? json : []);
+
+  let total = 0;
+  for (const id of serviceIds) {
+    const matched = rows.find((s) => String(s?.id) === String(id));
+    const parsed = Number(matched?.base_price);
+    const effectivePrice =
+      Number.isFinite(parsed) && parsed > 0
+        ? parsed
+        : getFallbackBasePrice(serviceNameHint || matched?.name, matched?.code);
+    if (!matched || effectivePrice === null || !Number.isFinite(effectivePrice) || effectivePrice <= 0) {
+      throw new Error(
+        'Consultation fee is not configured for this service yet. Please contact support.'
+      );
+    }
+    total += effectivePrice;
+  }
+  return Math.round(total * 100) / 100;
+}
+
 export const bookingService = {
   // Fetch all services (to map a service name to its service_type_id).
   getServices: async (): Promise<any[]> => {
-    const res = await fetch(
-      `${API_BASE_URL}/doctor/service-types/list?pageNo=1&pagesize=200&pagination_required=false&search=&branch_code=${BRANCH_CODE}`,
-      { headers: JSON_HEADERS }
+    const res = await apiFetch(
+      `/doctor/service-types/list?pageNo=1&pagesize=200&pagination_required=false&search=&branch_code=${BRANCH_CODE}`
     );
-    if (!res.ok) throw new Error('Failed to fetch services');
+    if (!res.ok) throw new Error(`Failed to fetch services (${res.status})`);
     const data = await res.json();
     return data.data || data;
   },
+
+  fetchFreshTotalPrice,
 
   // Fetch available slots for a service (no practitioner selection). Combines
   // consecutive 15-minute slots for the same resource into bookable blocks.
   getServiceAvailableSlots: async (serviceId: string, date: string): Promise<Slot[]> => {
     const params = new URLSearchParams({ date, service_type_id: serviceId });
 
-    const res = await fetch(
-      `${API_BASE_URL}/doctor/availability/service-available-slots?${params.toString()}`,
-      { headers: JSON_HEADERS }
+    const res = await apiFetch(
+      `/doctor/availability/service-available-slots?${params.toString()}`
     );
 
-    if (!res.ok) throw new Error('Failed to fetch service slots');
+    if (!res.ok) throw new Error(`Failed to fetch service slots (${res.status})`);
     const payload = await res.json();
 
     if (payload.slots && Array.isArray(payload.slots)) {
@@ -141,7 +181,15 @@ export const bookingService = {
         const [hourStr, minStr] = slot.start_time.split(':');
         const slotHour = parseInt(hourStr, 10);
         const slotMin = parseInt(minStr, 10);
-        const slotTime = new Date(now.getFullYear(), now.getMonth(), now.getDate(), slotHour, slotMin, 0, 0);
+        const slotTime = new Date(
+          now.getFullYear(),
+          now.getMonth(),
+          now.getDate(),
+          slotHour,
+          slotMin,
+          0,
+          0
+        );
 
         return slotTime > now;
       });
@@ -152,14 +200,52 @@ export const bookingService = {
     return [];
   },
 
-  // Insert appointment with payment. Returns the payload including checkout_url.
-  insertAppointmentWithPayment: async (payload: any): Promise<any> => {
-    const res = await fetch(`${API_BASE_URL}/appointment/appointments/InsertAppointmentWithPayment`, {
+  // Decrypt an encrypted_user_id returned by aiwo-auth on duplicate registration.
+  decryptUserId: async (encryptedUserId: string): Promise<any> => {
+    const res = await apiFetch('/user/user-id-crypto/encrypt', {
       method: 'POST',
-      headers: JSON_HEADERS,
+      body: JSON.stringify({ user_id: encryptedUserId }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data?.success === false) {
+      throw new BookingWriteError(classifyBookingWriteError(res.status, data));
+    }
+    return data;
+  },
+
+  // Fetch existing patient record(s) for a user_id.
+  getPatientsByUserId: async (userId: string | number): Promise<any> => {
+    const res = await apiFetch(`/doctor/patient/GetPatientsByUserId/${userId}`);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data?.message || `Failed to fetch patient record (${res.status})`);
+    }
+    return data;
+  },
+
+  // Create patient record via healthportal webhook.
+  createPatientWebhook: async (payload: Record<string, any>): Promise<any> => {
+    const res = await apiFetch('/doctor/webhooks/user-created', {
+      method: 'POST',
       body: JSON.stringify(payload),
     });
-    if (!res.ok) throw new Error('Failed to create appointment');
-    return res.json();
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data?.success === false) {
+      throw new BookingWriteError(classifyBookingWriteError(res.status, data));
+    }
+    return data;
+  },
+
+  // Insert appointment with payment. Returns the payload including checkout_url.
+  insertAppointmentWithPayment: async (payload: any): Promise<any> => {
+    const res = await apiFetch('/appointment/appointments/InsertAppointmentWithPayment', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data?.success === false) {
+      throw new BookingWriteError(classifyBookingWriteError(res.status, data));
+    }
+    return data;
   },
 };

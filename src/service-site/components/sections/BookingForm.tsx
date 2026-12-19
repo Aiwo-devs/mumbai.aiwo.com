@@ -19,6 +19,17 @@ import { format, addDays } from "date-fns";
 import { Loader2, AlertCircle } from "lucide-react";
 import { trackMeta, getFbCookies, META_PIXEL_ID } from "@/lib/meta";
 import { captureBookingLead, markBookingApiFailed, markBookingPaymentInitiated, type BookingLeadInput } from "@/lib/bookingSheet";
+import { AUTH_BASE_URL, fetchFreshTotalPrice } from "@/booking/bookingService";
+import {
+  apiFetch,
+  BOOKING_CONNECTION_ERROR_MESSAGE,
+  BookingAuthConnectionError,
+  BookingConfigError,
+  BookingWriteError,
+  classifyBookingWriteError,
+  clearBookingToken,
+  ensureBookingSession,
+} from "@/booking/tokenManager";
 
 declare global {
   interface Window {
@@ -53,8 +64,6 @@ const ROUTE_META: Record<string, { name: string; amount: number }> = {
 // on their pages and are left unchanged. The consultation service is resolved from
 // the live branch_code=MUM catalogue by its stable backend code (DOCTOR_CONSULTATION,
 // "General Doctor Consultation"), with a name fallback — no service UUID is hardcoded.
-const CONSULTATION_ROUTES = new Set<string>(['ivTherapy', 'sculpt']);
-const FIRST_GP_CONSULTATION_AMOUNT = 1999;
 const FIRST_GP_LABEL = 'First General Physician Consultation';
 const GP_CONSULTATION_CODE = 'DOCTOR_CONSULTATION';
 const matchesFirstGeneralPhysician = (s: any) =>
@@ -66,28 +75,10 @@ const matchesFirstGeneralPhysician = (s: any) =>
 export const BRANCH_ID = 'b0a11c00-0000-4000-8000-000000000002';
 export const BRANCH_CODE = 'MUM';
 
-// One transport contract for every environment: the browser only ever calls
-// same-origin paths. On the production host that is /api and /auth-api (routed to
-// the backend by production infrastructure); on every other host — local
-// `netlify dev`, Netlify deploy previews and branch deploys — it is the same-origin
-// Netlify Function proxies (netlify/functions/*-proxy), which forward to the upstream
-// host held in the server-only BOOKING_API_BASE_URL / AUTH_API_BASE_URL env vars.
-// No backend host or secret ever reaches the browser, and there is no cross-origin
-// CORS dependency.
-const isProductionHost = typeof window !== 'undefined' && window.location.hostname === GOOGLE_ADS_PRODUCTION_HOSTNAME;
-const BASE_API = isProductionHost ? '/api' : '/.netlify/functions/booking-api-proxy';
-const AUTH_API = isProductionHost ? '/auth-api' : '/.netlify/functions/auth-api-proxy';
-
-// A misconfigured/unreachable API (or a Netlify SPA rewrite) can answer an API
-// request with HTTP 200 + text/html (index.html). Parsing that as JSON only fails
-// later at res.json(); worse, a lenient parse could mis-read it as "success".
-// Reject anything that is not a real JSON API response BEFORE trusting it, so a
-// SPA-HTML fallback is never mistaken for data — identically in every environment.
-async function fetchJson(url: string, init?: RequestInit): Promise<any> {
-  const res = await fetch(url, init);
+async function fetchJson(path: string, init?: RequestInit): Promise<any> {
+  const res = await apiFetch(path, init);
   const contentType = (res.headers.get('content-type') || '').toLowerCase();
   if (!res.ok || !contentType.includes('application/json')) {
-    // Generic, non-technical marker; surfaced to users as a clean unavailable state.
     throw new Error('SERVICE_UNAVAILABLE');
   }
   return res.json();
@@ -127,12 +118,9 @@ export function BookingForm({ isInline = false }: { isInline?: boolean }) {
 
   const { data: servicesData, isLoading: isServicesLoading, isError: isServicesError, refetch: refetchServices } = useQuery({
     queryKey: ['service-types'],
-    // fetchJson() rejects any non-JSON/HTML response, so a same-origin SPA fallback
-    // can never be misread as a successful service load.
+    retry: (failureCount, err) => !(err instanceof BookingConfigError) && failureCount < 2,
     queryFn: async () => {
-      const json = await fetchJson(`${BASE_API}/doctor/service-types/list?pageNo=1&pagesize=100&pagination_required=false&search=&branch_code=${BRANCH_CODE}`, {
-        headers: { 'Content-Type': 'application/json', 'x-application-name': 'healthportal' }
-      });
+      const json = await fetchJson(`/doctor/service-types/list?pageNo=1&pagesize=200&pagination_required=false&search=&branch_code=${BRANCH_CODE}`);
       const servicesArray = json.data || [];
       return servicesArray.filter((s: any) => {
         const code = normalizeServiceCode(s.code);
@@ -267,11 +255,10 @@ export function BookingForm({ isInline = false }: { isInline?: boolean }) {
     setErrorMsg("");
 
     try {
-      // 1. Fetch slots for all selected services
+      // 1. Fetch slots for all selected services (via apiFetch)
       const slotPromises = formData.goals.map(async (gId) => {
-        const res = await fetch(`${BASE_API}/doctor/availability/service-available-slots?service_type_id=${gId}&date=${formData.date}`, {
-          headers: { 'Content-Type': 'application/json', 'x-application-name': 'healthportal' }
-        });
+        const res = await apiFetch(`/doctor/availability/service-available-slots?service_type_id=${gId}&date=${formData.date}`);
+        if (!res.ok) throw new Error(`Failed to fetch available slots (${res.status})`);
         const data = await res.json();
         const slots = data.slots || [];
         return { gId, slots: slots.map((s: any) => ({ ...s, service_id: gId })) };
@@ -352,8 +339,9 @@ export function BookingForm({ isInline = false }: { isInline?: boolean }) {
 
       const selectedSlots = chosenSequence;
 
-      // 2. Register User
-      const registerRes = await fetch(`${AUTH_API}/public/register/`, {
+      // 2. Ensure booking session exists and bind session_id with aiwo-auth
+      const { sessionId } = await ensureBookingSession();
+      const registerRes = await fetch(`${AUTH_BASE_URL}/public/register/`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-application-name': 'healthportal' },
         body: JSON.stringify({
@@ -362,48 +350,51 @@ export function BookingForm({ isInline = false }: { isInline?: boolean }) {
           country_code: '90', phone_number: formattedPhone, gender: 'male',
           family_member: false, referred_by: '', dob: today,
           height: '', weight: '', address_line1: '', city: '', postal_code: '',
-          password: generatedPassword, password2: generatedPassword, groups: ['customer']
+          password: generatedPassword, password2: generatedPassword, groups: ['customer'],
+          ...(sessionId ? { session_id: sessionId } : {}),
         })
       });
-      const registerData = await registerRes.json();
+      const registerData = await registerRes.json().catch(() => ({}));
 
       let patientId: string | null = null;
 
       if (!registerData.success) {
-        // Check if it's a phone-already-exists error with an encrypted_user_id we can resolve
+        // Check if it's an already-registered / duplicate error with an encrypted_user_id we can resolve
+        const allErrorText = registerData.errors
+          ? Object.values(registerData.errors).flat().join(' ').toLowerCase()
+          : '';
         const isPhoneDuplicate =
-          registerData.error === 'validation_error' &&
-          registerData.errors?.phone_number &&
-          String(registerData.errors.phone_number).toLowerCase().includes('already exists') &&
-          registerData.encrypted_user_id;
+          Boolean(registerData.encrypted_user_id) &&
+          (registerData.error === 'validation_error' ||
+            allErrorText.includes('already registered') ||
+            allErrorText.includes('already exists'));
 
         if (isPhoneDuplicate) {
-          // Step A: decrypt the encrypted_user_id to get the numeric user_id
-          const decryptRes = await fetch(`${BASE_API}/user/user-id-crypto/encrypt`, {
+          // Step A: decrypt the encrypted_user_id to get the numeric user_id (via apiFetch)
+          const decryptRes = await apiFetch('/user/user-id-crypto/encrypt', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'x-application-name': 'healthportal' },
             body: JSON.stringify({ user_id: registerData.encrypted_user_id })
           });
-          const decryptData = await decryptRes.json();
-          if (!decryptData.success || !decryptData.user_id) {
+          const decryptData = await decryptRes.json().catch(() => ({}));
+          if (!decryptRes.ok || decryptData?.success === false) {
+            throw new BookingWriteError(classifyBookingWriteError(decryptRes.status, decryptData));
+          }
+          if (!decryptData.user_id) {
             throw new Error('User already registered but could not retrieve account. Please contact support.');
           }
           const resolvedUserId = decryptData.user_id;
 
-          // Step B: fetch existing patient record by user_id
-          const patientRes = await fetch(`${BASE_API}/doctor/patient/GetPatientsByUserId/${resolvedUserId}`, {
-            headers: { 'Content-Type': 'application/json', 'x-application-name': 'healthportal' }
-          });
-          const patientData = await patientRes.json();
+          // Step B: fetch existing patient record by user_id (via apiFetch)
+          const patientRes = await apiFetch(`/doctor/patient/GetPatientsByUserId/${resolvedUserId}`);
+          const patientData = await patientRes.json().catch(() => ({}));
           const existingPatient = patientData?.patients?.[0];
           if (existingPatient?.id) {
             // Patient record already exists — use it directly
             patientId = existingPatient.id;
           } else {
-            // User exists but has no patient record yet — create one via webhook
-            const webhookRes = await fetch(`${BASE_API}/doctor/webhooks/user-created`, {
+            // User exists but has no patient record yet — create one via webhook (via apiFetch)
+            const webhookRes = await apiFetch('/doctor/webhooks/user-created', {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json', 'x-application-name': 'healthportal' },
               body: JSON.stringify({
                 user_id: resolvedUserId, email: dummyEmail, first_name: formData.firstName, last_name: formData.lastName,
                 username, password: generatedPassword, phone_number: formattedPhone,
@@ -411,7 +402,10 @@ export function BookingForm({ isInline = false }: { isInline?: boolean }) {
                 branch_id: BRANCH_ID
               })
             });
-            const webhookData = await webhookRes.json();
+            const webhookData = await webhookRes.json().catch(() => ({}));
+            if (!webhookRes.ok || webhookData?.success === false) {
+              throw new BookingWriteError(classifyBookingWriteError(webhookRes.status, webhookData));
+            }
             patientId = webhookData?.data?.patient_id;
             if (!patientId) throw new Error('User already registered but could not create patient record. Please contact support.');
           }
@@ -425,14 +419,13 @@ export function BookingForm({ isInline = false }: { isInline?: boolean }) {
         }
       }
 
-      // New user path: create patient via webhook
+      // New user path: create patient via webhook (via apiFetch)
       if (!patientId) {
         const userId = registerData.data?.user?.id;
 
         // 3. Webhook Patient Creation
-        const webhookRes = await fetch(`${BASE_API}/doctor/webhooks/user-created`, {
+        const webhookRes = await apiFetch('/doctor/webhooks/user-created', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'x-application-name': 'healthportal' },
           body: JSON.stringify({
             user_id: userId, email: dummyEmail, first_name: formData.firstName, last_name: formData.lastName,
             username, password: generatedPassword, phone_number: formattedPhone,
@@ -440,7 +433,10 @@ export function BookingForm({ isInline = false }: { isInline?: boolean }) {
             branch_id: BRANCH_ID
           })
         });
-        const webhookData = await webhookRes.json();
+        const webhookData = await webhookRes.json().catch(() => ({}));
+        if (!webhookRes.ok || webhookData?.success === false) {
+          throw new BookingWriteError(classifyBookingWriteError(webhookRes.status, webhookData));
+        }
         patientId = webhookData?.data?.patient_id;
         if (!patientId) throw new Error("Failed to create patient record");
       }
@@ -472,27 +468,8 @@ export function BookingForm({ isInline = false }: { isInline?: boolean }) {
         };
       });
 
-      // Charge amount = the authoritative Mumbai price from ROUTE_META (single
-      // source of truth; must match the price shown on the page). For the generic
-      // services picker (routeType "none", homepage) map by the fetched service
-      // name to the same Mumbai values.
-      let amount = ROUTE_META[routeType]?.amount ?? 0;
-      if (CONSULTATION_ROUTES.has(routeType)) {
-        // IV Therapy / AIWO Sculpt initial booking = First General Physician
-        // consultation charge (₹1,999), distinct from the treatment catalogue price.
-        amount = FIRST_GP_CONSULTATION_AMOUNT;
-      }
-      if (routeType === "none") {
-        const selectedServiceObj = services?.find((s: any) => s.id === formData.goals[0]);
-        if (selectedServiceObj) {
-          const sName = selectedServiceObj.name.toLowerCase();
-          if (sName.includes('vo2')) amount = 7999;
-          else if (sName.includes('rmr')) amount = 4999;      // explicit override
-          else if (sName.includes('sculpt')) amount = 3500;
-          else if (sName.includes('posture')) amount = 4999;
-          else if (sName.includes('iv') || sName.includes('infusion')) amount = 14999;
-        }
-      }
+      // Re-fetch live base_price from /doctor/service-types/list right before payment
+      const amount = await fetchFreshTotalPrice(formData.goals, BRANCH_CODE);
 
       // Format date for notes (DD-MM-YYYY)
       const [yr, mo, dy] = formData.date.split('-');
@@ -538,14 +515,13 @@ export function BookingForm({ isInline = false }: { isInline?: boolean }) {
         redirect_url: typeof window !== 'undefined' ? window.location.origin + window.location.pathname : '',
       };
 
-      const res = await fetch(`${BASE_API}/appointment/appointments/InsertAppointmentWithPayment`, {
+      const res = await apiFetch('/appointment/appointments/InsertAppointmentWithPayment', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'x-application-name': 'healthportal' },
         body: JSON.stringify(payload)
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.success) {
-        throw new Error(data?.message || 'Booking failed');
+      if (!res.ok || data?.success === false) {
+        throw new BookingWriteError(classifyBookingWriteError(res.status, data));
       }
 
       // ── Google Sheet: mark the lead as payment-initiated, fire-and-forget ──
@@ -596,7 +572,45 @@ export function BookingForm({ isInline = false }: { isInline?: boolean }) {
     } catch (err: any) {
       // ── Google Sheet: mark the lead as failed, fire-and-forget ──
       markBookingApiFailed(leadReference, leadInput);
-      setErrorMsg(err.message || 'An error occurred during booking.');
+      if (err instanceof BookingConfigError) {
+        setErrorMsg(err.message);
+      } else if (err instanceof BookingAuthConnectionError) {
+        setErrorMsg(BOOKING_CONNECTION_ERROR_MESSAGE);
+      } else if (err instanceof BookingWriteError) {
+        switch (err.action) {
+          case 'sign_in':
+            setStep(2);
+            setErrorMsg(err.message);
+            break;
+          case 'restart_service':
+            clearBookingToken();
+            setFormData(prev => ({ ...prev, timeSlot: "" }));
+            setStep(1);
+            setErrorMsg(err.message);
+            break;
+          case 'price_mismatch': {
+            try {
+              const latest = await fetchFreshTotalPrice(formData.goals, BRANCH_CODE);
+              setErrorMsg(`The fee has been updated to ₹${latest}. Please review and confirm again.`);
+            } catch {
+              setErrorMsg(err.message);
+            }
+            break;
+          }
+          case 'pick_another_slot':
+            setFormData(prev => ({ ...prev, timeSlot: "" }));
+            setStep(1);
+            setErrorMsg(err.message);
+            break;
+          case 'retry_later':
+          case 'show_message':
+          default:
+            setErrorMsg(err.message);
+            break;
+        }
+      } else {
+        setErrorMsg(err?.message || 'An error occurred during booking.');
+      }
     } finally {
       setIsBooking(false);
     }

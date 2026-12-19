@@ -1,8 +1,9 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- the healthportal service
    catalogue shape is not typed in this project; validated at runtime. */
 import { useQuery } from '@tanstack/react-query';
-import { bookingService } from './bookingService';
+import { bookingService, getFallbackBasePrice } from './bookingService';
 import { ServiceBooking } from './ServiceBooking';
+import { BookingAuthConnectionError, BookingConfigError } from './tokenManager';
 
 // Maps each live service route to the service name used to (a) resolve the real
 // service_type_id from the branch catalogue and (b) determine the charge in
@@ -69,10 +70,11 @@ interface ServiceBookingWidgetProps {
 export function ServiceBookingWidget({ serviceName: explicitName }: ServiceBookingWidgetProps) {
   const serviceName = resolveServiceName(explicitName);
 
-  const { data, isLoading, isError, refetch } = useQuery({
+  const { data, isLoading, isError, error, refetch } = useQuery({
     queryKey: ['booking-services'],
     queryFn: () => bookingService.getServices(),
     staleTime: 5 * 60 * 1000,
+    retry: (failureCount, err) => !(err instanceof BookingConfigError) && failureCount < 2,
   });
 
   const resolved = (() => {
@@ -107,25 +109,39 @@ export function ServiceBookingWidget({ serviceName: explicitName }: ServiceBooki
   }
 
   if (isError || !resolved) {
+    const isConfigErr = error instanceof BookingConfigError;
+    const errorMessage =
+      isConfigErr || error instanceof BookingAuthConnectionError
+        ? error.message
+        : "We couldn't load availability right now. Please try again.";
     return (
       <div className="service-booking-widget">
         <div className="booking-error">
-          We couldn't load availability right now. Please try again.
-          <div style={{ marginTop: '1rem' }}>
-            <button type="button" className="btn-primary form-submit" onClick={() => refetch()}>
-              Retry
-            </button>
-          </div>
+          {errorMessage}
+          {!isConfigErr && (
+            <div style={{ marginTop: '1rem' }}>
+              <button type="button" className="btn-primary form-submit" onClick={() => refetch()}>
+                Retry
+              </button>
+            </div>
+          )}
         </div>
       </div>
     );
   }
+
+  const parsedPrice = Number(resolved.base_price);
+  const initialBasePrice =
+    Number.isFinite(parsedPrice) && parsedPrice > 0
+      ? parsedPrice
+      : getFallbackBasePrice(serviceName, resolved.code);
 
   return (
     <ServiceBooking
       serviceId={resolved.id}
       serviceName={serviceName}
       serviceCode={resolved.code}
+      initialBasePrice={initialBasePrice}
       landingPage={typeof window !== 'undefined' ? window.location.pathname : serviceName}
     />
   );

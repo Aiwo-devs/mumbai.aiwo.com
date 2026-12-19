@@ -37,7 +37,9 @@ export function PatientDetailsForm({ state, dispatch }: PatientDetailsFormProps)
       </div>
       <p className="booking-step__desc">Please provide your contact information to secure your booking.</p>
 
-      {error && <div className="booking-error">{error}</div>}
+      {(error || state.submitError) && (
+        <div className="booking-error">{error || state.submitError}</div>
+      )}
 
       <form className="booking-form" onSubmit={handleSubmit}>
         <div className="form-group-row">

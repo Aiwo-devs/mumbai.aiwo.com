@@ -154,7 +154,9 @@ export function SlotSelection({ state, dispatch }: SlotSelectionProps) {
       )}
 
       {loading && <div className="booking-loading">Loading available slots...</div>}
-      {error && <div className="booking-error">{error}</div>}
+      {(error || state.submitError) && (
+        <div className="booking-error">{error || state.submitError}</div>
+      )}
 
       {!loading && !error && filteredSlots.length === 0 && (
         <div className="booking-empty">No availability on this date. Please select another date.</div>
